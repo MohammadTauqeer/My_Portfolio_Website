@@ -10,12 +10,15 @@ import {
   MessageSquare,
   RotateCcw,
   Phone,
+  PhoneCall,
   PhoneOff,
   Mic,
   MicOff,
   Volume2,
   VolumeX,
   AudioLines,
+  Copy,
+  Check,
 } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
 
@@ -40,6 +43,72 @@ type VoiceStatus =
   | 'error'
 
 type VoiceLang = 'en-US' | 'ur-PK'
+
+type CallMode = 'none' | 'voice' | 'phone'
+
+type VoiceProfileKey = 'calm' | 'natural' | 'crisp'
+
+interface VoiceProfile {
+  label: string
+  rate: number
+  pitch: number
+}
+
+const VOICE_PROFILES: Record<VoiceProfileKey, VoiceProfile> = {
+  calm: { label: 'Calm', rate: 0.92, pitch: 1.0 },
+  natural: { label: 'Natural', rate: 0.98, pitch: 1.03 },
+  crisp: { label: 'Crisp', rate: 1.08, pitch: 1.04 },
+}
+
+const ROMAN_URDU_PRONUNCIATIONS: Record<string, string> = {
+  assalam: 'assalaam',
+  salam: 'salaam',
+  shukriya: 'shukria',
+  kyun: 'kyoon',
+  kyu: 'kyoon',
+  kya: 'kyaa',
+  hai: 'hay',
+  hain: 'hen',
+  mein: 'main',
+  nahi: 'nahee',
+  nahin: 'nahee',
+  bohat: 'bohot',
+  bahut: 'bohot',
+  thik: 'theek',
+  achha: 'achcha',
+  acha: 'achcha',
+  ji: 'jee',
+  ka: 'kaa',
+  ki: 'kee',
+  ke: 'kay',
+  se: 'say',
+  pe: 'pay',
+  bhi: 'bhee',
+  koi: 'koee',
+  tauqeer: 'Taukeer',
+  mujhe: 'mujh-ay',
+  mere: 'mayray',
+  meri: 'mayree',
+  mera: 'mayraa',
+  kaise: 'kaisay',
+  jaise: 'jaisay',
+  waise: 'waisay',
+  chahiye: 'chaahiye',
+  chahte: 'chaahtay',
+  karna: 'karnaa',
+  karen: 'karain',
+  kiya: 'kiyaa',
+  pehle: 'pehlay',
+  ziyada: 'zyaadaa',
+  zyada: 'zyaadaa',
+  dekhein: 'daikhain',
+  poochein: 'poochain',
+}
+
+const ROMAN_URDU_WORD_REGEX = new RegExp(
+  `\\b(${Object.keys(ROMAN_URDU_PRONUNCIATIONS).join('|')})\\b`,
+  'gi'
+)
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string
@@ -86,6 +155,9 @@ type SpeechRecognitionConstructor = new () => SpeechRecognitionLike
 const FALLBACK_REPLY =
   "Sorry, I couldn't process your request right now. Please reach out via email or LinkedIn!"
 
+const AI_PHONE_NUMBER_DISPLAY = '+1 (712) 671 6061'
+const AI_PHONE_NUMBER_TEL = 'tel:+17126716061'
+
 function extractChatReply(data: unknown): string {
   if (data && typeof data === 'object') {
     const { text, reply } = data as ChatApiResponse
@@ -117,13 +189,159 @@ function isSpeechSynthesisSupported(): boolean {
 }
 
 function formatTextForSpeech(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, ' ')
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, ' code snippet ')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/[*_~#>]+/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+|www\.\S+/gi, ' ')
+    .replace(/\b([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+)\.([a-zA-Z]{2,})\b/g, '$1 at $2 dot $3')
+    .replace(/(?:[\uD83C-\uDBFF][\uDC00-\uDFFF]|[\u2600-\u27BF\uFE0F])/g, ' ')
+    .replace(/^\s*[-*•]+\s+/gm, '')
+    .replace(/[*_~#>|]+/g, ' ')
+    .replace(/\bNext\.js\b/gi, 'Next JS')
+    .replace(/\bReact\.js\b/gi, 'React JS')
+    .replace(/\bNode\.js\b/gi, 'Node JS')
+    .replace(/\bUI\/UX\b/gi, 'U I and U X')
+    .replace(/\be\.g\./gi, 'for example')
+    .replace(/\bi\.e\./gi, 'that is')
+    .replace(/\betc\./gi, 'and so on')
+    .replace(/\s*&\s*/g, ' and ')
+    .replace(/([a-zA-Z])\/([a-zA-Z])/g, '$1 or $2')
     .replace(/\s+/g, ' ')
     .trim()
+
+  return cleaned.replace(ROMAN_URDU_WORD_REGEX, (match) => {
+    // Preserve uppercase acronyms such as SE, KI, KA, PE.
+    if (match.length <= 3 && match === match.toUpperCase()) {
+      return match
+    }
+    return ROMAN_URDU_PRONUNCIATIONS[match.toLowerCase()] ?? match
+  })
+}
+
+function scoreVoice(
+  voice: SpeechSynthesisVoice,
+  targetLang: VoiceLang,
+  hasUrduScript: boolean
+): number {
+  const voiceLang = voice.lang.toLowerCase()
+  const targetLower = targetLang.toLowerCase()
+  const targetPrefix = targetLower.split('-')[0]
+  const nameLower = voice.name.toLowerCase()
+
+  let score = 0
+
+  if (hasUrduScript) {
+    if (voiceLang === 'ur-pk') score += 160
+    else if (voiceLang.startsWith('ur')) score += 120
+    else if (voiceLang.startsWith('hi') || voiceLang === 'en-in') score += 60
+  } else {
+    if (voiceLang === targetLower) score += 120
+    else if (voiceLang.startsWith(`${targetPrefix}-`) || voiceLang === targetPrefix) score += 80
+    else if (targetLang === 'ur-PK') {
+      // Roman Urdu (Latin script) sounds smoother on Indian/US/UK neural English voices when no ur-PK voice exists.
+      if (voiceLang === 'en-in') score += 95
+      else if (voiceLang === 'en-us' || voiceLang === 'en-gb') score += 75
+      else if (voiceLang.startsWith('en')) score += 60
+    } else if (voiceLang.startsWith('en')) {
+      score += 50
+    }
+  }
+
+  if (nameLower.includes('natural') || nameLower.includes('neural')) score += 90
+  if (nameLower.includes('online')) score += 25
+  if (nameLower.includes('google')) score += 70
+  if (nameLower.includes('microsoft')) score += 40
+  if (
+    nameLower.includes('aria') ||
+    nameLower.includes('jenny') ||
+    nameLower.includes('guy') ||
+    nameLower.includes('uzma') ||
+    nameLower.includes('asad') ||
+    nameLower.includes('neerja') ||
+    nameLower.includes('prabhat') ||
+    nameLower.includes('samantha') ||
+    nameLower.includes('daniel') ||
+    nameLower.includes('karen') ||
+    nameLower.includes('enhanced') ||
+    nameLower.includes('premium')
+  ) {
+    score += 30
+  }
+
+  if (nameLower.includes('espeak') || nameLower.includes('eloquence')) score -= 80
+  if (nameLower.includes('compact')) score -= 25
+  if (voice.default) score += 5
+
+  return score
+}
+
+function selectBestVoice(
+  voices: SpeechSynthesisVoice[],
+  targetLang: VoiceLang,
+  spokenText: string
+): SpeechSynthesisVoice | null {
+  if (!voices.length) return null
+  const hasUrduScript = /[\u0600-\u06FF]/.test(spokenText)
+
+  let bestVoice: SpeechSynthesisVoice | null = null
+  let bestScore = -Infinity
+
+  for (const voice of voices) {
+    const score = scoreVoice(voice, targetLang, hasUrduScript)
+    if (score > bestScore) {
+      bestScore = score
+      bestVoice = voice
+    }
+  }
+
+  return bestScore > 0 ? bestVoice : voices[0]
+}
+
+function splitSpeechChunks(text: string, maxLength = 180): string[] {
+  const sentences = text
+    .split(/(?<=[.!?۔])\s+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+
+  const chunks: string[] = []
+  for (const sentence of sentences) {
+    if (sentence.length <= maxLength) {
+      chunks.push(sentence)
+      continue
+    }
+
+    const clauses = sentence.split(/(?<=[,;:])\s+/)
+    let current = ''
+    for (const clause of clauses) {
+      if (current && current.length + clause.length + 1 > maxLength) {
+        chunks.push(current.trim())
+        current = clause
+      } else {
+        current = current ? `${current} ${clause}` : clause
+      }
+    }
+
+    if (current.trim()) {
+      if (current.length <= maxLength) {
+        chunks.push(current.trim())
+      } else {
+        const words = current.trim().split(/\s+/)
+        let line = ''
+        for (const word of words) {
+          if (line && line.length + word.length + 1 > maxLength) {
+            chunks.push(line)
+            line = word
+          } else {
+            line = line ? `${line} ${word}` : word
+          }
+        }
+        if (line) chunks.push(line)
+      }
+    }
+  }
+
+  return chunks
 }
 
 const quickPrompts = [
@@ -143,15 +361,18 @@ export default function ChatBot() {
   ])
   const [inputValue, setInputValue] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [isCallActive, setIsCallActive] = useState(false)
+  const [callMode, setCallMode] = useState<CallMode>('none')
   const [isMuted, setIsMuted] = useState(false)
   const [isSpeakerOn, setIsSpeakerOn] = useState(true)
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle')
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
   const [liveTranscript, setLiveTranscript] = useState('')
   const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-US')
+  const [voiceProfile, setVoiceProfile] = useState<VoiceProfileKey>('natural')
   const [speechInputAvailable, setSpeechInputAvailable] = useState(true)
   const [speechOutputAvailable, setSpeechOutputAvailable] = useState(true)
+  const [copiedPhone, setCopiedPhone] = useState(false)
+  const [phoneDialConfirmed, setPhoneDialConfirmed] = useState(false)
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const requestIdRef = useRef(0)
@@ -165,25 +386,55 @@ export default function ChatBot() {
   const isSpeakingRef = useRef(false)
   const hasFatalVoiceErrorRef = useRef(false)
   const voiceLangRef = useRef<VoiceLang>('en-US')
+  const voiceProfileRef = useRef<VoiceProfileKey>('natural')
+  const availableVoicesRef = useRef<SpeechSynthesisVoice[]>([])
   const callSessionRef = useRef(0)
   const utteranceIdRef = useRef(0)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null)
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const sendQueryRef = useRef<(queryText: string, callSession?: number) => Promise<void>>(
     async () => {}
   )
 
   useEffect(() => {
     setSpeechInputAvailable(getSpeechRecognitionConstructor() !== null)
-    setSpeechOutputAvailable(isSpeechSynthesisSupported())
+    const hasSynth = isSpeechSynthesisSupported()
+    setSpeechOutputAvailable(hasSynth)
+
+    if (!hasSynth) return
+
+    const syncVoices = () => {
+      try {
+        availableVoicesRef.current = window.speechSynthesis.getVoices()
+      } catch {
+        availableVoicesRef.current = []
+      }
+    }
+
+    syncVoices()
+    const synth = window.speechSynthesis
+    if (typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', syncVoices)
+      return () => {
+        synth.removeEventListener('voiceschanged', syncVoices)
+      }
+    }
+
+    synth.onvoiceschanged = syncVoices
+    return () => {
+      if (synth.onvoiceschanged === syncVoices) {
+        synth.onvoiceschanged = null
+      }
+    }
   }, [])
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight
     }
-  }, [messages, isOpen, isLoading, isCallActive, liveTranscript])
+  }, [messages, isOpen, isLoading, callMode, liveTranscript])
 
   const clearRestartTimer = useCallback(() => {
     if (restartTimerRef.current) {
@@ -412,7 +663,8 @@ export default function ChatBot() {
       }
 
       const spokenText = formatTextForSpeech(rawText)
-      if (!spokenText) {
+      const chunks = spokenText ? splitSpeechChunks(spokenText) : []
+      if (!chunks.length) {
         resumeAfterSpeech(sessionId)
         return
       }
@@ -421,58 +673,127 @@ export default function ChatBot() {
       stopSpeaking()
 
       const currentUtteranceId = ++utteranceIdRef.current
-      const utterance = new SpeechSynthesisUtterance(spokenText)
-      const langPrefix = voiceLangRef.current.split('-')[0].toLowerCase()
-      const voices = window.speechSynthesis.getVoices()
-      const preferredVoice =
-        voices.find(v => v.lang.toLowerCase().startsWith(langPrefix) && v.localService) ??
-        voices.find(v => v.lang.toLowerCase().startsWith(langPrefix))
+      const voices = availableVoicesRef.current.length
+        ? availableVoicesRef.current
+        : window.speechSynthesis.getVoices()
+      availableVoicesRef.current = voices
 
-      if (preferredVoice) {
-        utterance.voice = preferredVoice
-      }
-      utterance.lang = voiceLangRef.current
-      utterance.rate = 1
-      utterance.pitch = 1
+      const selectedVoice = selectBestVoice(voices, voiceLangRef.current, spokenText)
 
       isSpeakingRef.current = true
-      utteranceRef.current = utterance
       setVoiceStatus('speaking')
 
-      const handleFinish = () => {
+      const finishSpeaking = () => {
         if (currentUtteranceId !== utteranceIdRef.current) return
         isSpeakingRef.current = false
         utteranceRef.current = null
         resumeAfterSpeech(sessionId)
       }
 
-      utterance.onend = handleFinish
-      utterance.onerror = handleFinish
+      const speakChunk = (chunkIndex: number) => {
+        if (
+          currentUtteranceId !== utteranceIdRef.current ||
+          sessionId !== callSessionRef.current ||
+          !isCallActiveRef.current ||
+          !isSpeakerOnRef.current
+        ) {
+          return
+        }
 
-      try {
-        window.speechSynthesis.speak(utterance)
-      } catch {
-        handleFinish()
+        const profile = VOICE_PROFILES[voiceProfileRef.current]
+        const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex])
+
+        if (selectedVoice) {
+          utterance.voice = selectedVoice
+        }
+        utterance.lang = selectedVoice?.lang || voiceLangRef.current
+        utterance.rate = profile.rate
+        utterance.pitch = profile.pitch
+        utteranceRef.current = utterance
+
+        utterance.onend = () => {
+          if (currentUtteranceId !== utteranceIdRef.current) return
+          if (chunkIndex + 1 < chunks.length) {
+            speakChunk(chunkIndex + 1)
+          } else {
+            finishSpeaking()
+          }
+        }
+
+        utterance.onerror = () => {
+          finishSpeaking()
+        }
+
+        try {
+          window.speechSynthesis.speak(utterance)
+        } catch {
+          finishSpeaking()
+        }
       }
+
+      speakChunk(0)
     },
     [resumeAfterSpeech, stopRecognition, stopSpeaking]
   )
 
-  const endCall = useCallback(() => {
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }, [])
+
+  const handleCopyPhoneNumber = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return
+    try {
+      await navigator.clipboard.writeText(AI_PHONE_NUMBER_DISPLAY)
+      setCopiedPhone(true)
+      clearCopyTimer()
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedPhone(false)
+        copyTimerRef.current = null
+      }, 2000)
+    } catch {
+      // Ignore clipboard permission errors in restricted contexts.
+    }
+  }, [clearCopyTimer])
+
+  const stopVoiceSession = useCallback(() => {
     callSessionRef.current += 1
     isCallActiveRef.current = false
     isMutedRef.current = false
     hasFatalVoiceErrorRef.current = false
     stopRecognition()
     stopSpeaking()
-    setIsCallActive(false)
     setIsMuted(false)
     setLiveTranscript('')
     setVoiceNotice(null)
     setVoiceStatus('idle')
   }, [stopRecognition, stopSpeaking])
 
-  const startCall = useCallback(() => {
+  const endCall = useCallback(() => {
+    stopVoiceSession()
+    clearCopyTimer()
+    setCopiedPhone(false)
+    setPhoneDialConfirmed(false)
+    setCallMode('none')
+  }, [clearCopyTimer, stopVoiceSession])
+
+  const openPhoneMode = useCallback(() => {
+    // End any active browser voice session so Web Speech mic/TTS never interferes with phone calls.
+    stopVoiceSession()
+    clearCopyTimer()
+    setCopiedPhone(false)
+    setPhoneDialConfirmed(false)
+    setIsOpen(true)
+    setCallMode('phone')
+  }, [clearCopyTimer, stopVoiceSession])
+
+  const startVoiceCall = useCallback(() => {
+    clearCopyTimer()
+    setCopiedPhone(false)
+    setPhoneDialConfirmed(false)
+
     const nextSession = ++callSessionRef.current
     const hasRecognition = getSpeechRecognitionConstructor() !== null
     const hasSynthesis = isSpeechSynthesisSupported()
@@ -485,7 +806,7 @@ export default function ChatBot() {
     hasFatalVoiceErrorRef.current = false
 
     setIsOpen(true)
-    setIsCallActive(true)
+    setCallMode('voice')
     setIsMuted(false)
     setLiveTranscript('')
 
@@ -519,7 +840,7 @@ export default function ChatBot() {
     }
 
     startListening(nextSession)
-  }, [startListening])
+  }, [clearCopyTimer, startListening])
 
   const toggleMute = useCallback(() => {
     if (!isCallActiveRef.current) return
@@ -578,14 +899,20 @@ export default function ChatBot() {
     [startListening]
   )
 
+  const handleVoiceProfileChange = useCallback((nextProfile: VoiceProfileKey) => {
+    voiceProfileRef.current = nextProfile
+    setVoiceProfile(nextProfile)
+  }, [])
+
   useEffect(() => {
     return () => {
       callSessionRef.current += 1
       isCallActiveRef.current = false
+      clearCopyTimer()
       stopRecognition()
       stopSpeaking()
     }
-  }, [stopRecognition, stopSpeaking])
+  }, [clearCopyTimer, stopRecognition, stopSpeaking])
 
   const sendQuery = async (queryText: string, activeCallSession?: number) => {
     const trimmedQuery = queryText.trim()
@@ -675,7 +1002,7 @@ export default function ChatBot() {
     requestIdRef.current += 1
     isLoadingRef.current = false
     setIsLoading(false)
-    if (isCallActiveRef.current) {
+    if (callMode !== 'none' || isCallActiveRef.current) {
       endCall()
     }
     setMessages([
@@ -688,11 +1015,14 @@ export default function ChatBot() {
   }
 
   const handleCloseWidget = () => {
-    if (isCallActiveRef.current) {
+    if (callMode !== 'none' || isCallActiveRef.current) {
       endCall()
     }
     setIsOpen(false)
   }
+
+  const isVoiceActive = callMode === 'voice'
+  const isPhoneActive = callMode === 'phone'
 
   const voiceStatusLabel: Record<VoiceStatus, string> = {
     idle: 'Ready',
@@ -716,66 +1046,89 @@ export default function ChatBot() {
             className="absolute bottom-20 right-0 w-[calc(100vw-2rem)] sm:w-96 md:w-[400px] h-[520px] max-h-[80vh] bg-white/95 dark:bg-[#090314]/95 backdrop-blur-2xl border border-purple-200 dark:border-purple-500/30 rounded-3xl shadow-2xl shadow-purple-500/10 dark:shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_50px_rgba(147,51,234,0.2)] flex flex-col overflow-hidden"
           >
             {/* Header */}
-            <div className="p-4 border-b border-purple-200/80 dark:border-purple-500/20 bg-gradient-to-r from-purple-100/50 dark:from-purple-950/40 via-white/80 dark:via-black/60 to-purple-100/50 dark:to-purple-950/40 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="relative">
-                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-purple-500 to-violet-700 p-[1.5px] shadow-sm">
+            <div className="px-3 py-3 sm:p-4 border-b border-purple-200/80 dark:border-purple-500/20 bg-gradient-to-r from-purple-100/50 dark:from-purple-950/40 via-white/80 dark:via-black/60 to-purple-100/50 dark:to-purple-950/40 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="relative shrink-0">
+                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-purple-500 to-violet-700 p-[1.5px] shadow-sm">
                     <div className="w-full h-full rounded-xl bg-purple-50 dark:bg-[#0c041c] flex items-center justify-center text-purple-600 dark:text-purple-300">
                       <Sparkles className="w-4 h-4 text-purple-600 dark:text-purple-300" />
                     </div>
                   </div>
                   <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#090314]" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="font-semibold text-slate-900 dark:text-white text-sm tracking-tight flex items-center gap-1.5" style={{ fontFamily: 'var(--font-jetbrains)' }}>
                     <span>Tauqeer</span>
                     <span className="text-purple-600 dark:text-purple-400">AI</span>
                   </h3>
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    <span>{isCallActive ? `Voice Call • ${voiceStatusLabel[voiceStatus]}` : 'Online • Roman Urdu & Eng'}</span>
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 min-w-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                    <span className="truncate">
+                      {isVoiceActive
+                        ? `Voice Chat • ${voiceStatusLabel[voiceStatus]}`
+                        : isPhoneActive
+                          ? 'Phone Call • AI Assistant'
+                          : 'Online • Roman Urdu & Eng'}
+                    </span>
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  onClick={isCallActive ? endCall : startCall}
-                  title={isCallActive ? 'End voice call' : 'Start voice call'}
-                  aria-label={isCallActive ? 'End voice call' : 'Start voice call'}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-all border ${
-                    isCallActive
+                  onClick={isVoiceActive ? endCall : startVoiceCall}
+                  aria-pressed={isVoiceActive}
+                  title={isVoiceActive ? 'Stop browser voice chat' : 'Start browser voice chat'}
+                  aria-label={isVoiceActive ? 'Stop browser voice chat' : 'Start browser voice chat'}
+                  className={`px-2 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 transition-all border whitespace-nowrap ${
+                    isVoiceActive
                       ? 'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
                       : 'bg-purple-100/80 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-500/30 hover:bg-purple-200/70 dark:hover:bg-purple-500/25'
                   }`}
                 >
-                  <Phone className="w-3.5 h-3.5" />
-                  <span>{isCallActive ? 'Live' : 'Call'}</span>
+                  <AudioLines className="w-3.5 h-3.5 shrink-0" />
+                  <span>Voice Chat</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={isPhoneActive ? endCall : openPhoneMode}
+                  aria-pressed={isPhoneActive}
+                  title={isPhoneActive ? 'Close AI phone call panel' : 'Call AI phone assistant'}
+                  aria-label={isPhoneActive ? 'Close AI phone call panel' : 'Open AI phone call panel'}
+                  className={`px-2 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1 transition-all border whitespace-nowrap ${
+                    isPhoneActive
+                      ? 'bg-violet-600 text-white border-violet-500 shadow-sm shadow-purple-500/25'
+                      : 'bg-purple-100/80 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-500/30 hover:bg-purple-200/70 dark:hover:bg-purple-500/25'
+                  }`}
+                >
+                  <Phone className="w-3.5 h-3.5 shrink-0" />
+                  <span>Call</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleResetChat}
                   title="Reset conversation"
-                  className="p-2 text-slate-500 dark:text-slate-400 hover:text-purple-700 dark:hover:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-500/10 rounded-xl transition-colors"
+                  className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-purple-700 dark:hover:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-500/10 rounded-xl transition-colors"
                 >
-                  <RotateCcw className="w-4 h-4" />
+                  <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 </button>
                 <button 
                   type="button"
                   onClick={handleCloseWidget}
                   title="Close chat"
-                  className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-purple-100 dark:hover:bg-purple-500/10 rounded-xl transition-colors"
+                  className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-purple-100 dark:hover:bg-purple-500/10 rounded-xl transition-colors"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 </button>
               </div>
             </div>
 
-            {/* Voice Call View / Bar */}
-            <AnimatePresence>
-              {isCallActive && (
+            {/* Mutually Exclusive Mode Views: Browser Voice Chat vs Live AI Phone Line */}
+            <AnimatePresence mode="wait">
+              {isVoiceActive && (
                 <motion.div
+                  key="voice-panel"
                   initial={{ height: 0, opacity: 0 }}
                   animate={{ height: 'auto', opacity: 1 }}
                   exit={{ height: 0, opacity: 0 }}
@@ -783,7 +1136,7 @@ export default function ChatBot() {
                   className="overflow-hidden border-b border-purple-200/80 dark:border-purple-500/20 bg-gradient-to-b from-purple-100/70 via-purple-50/70 to-white/80 dark:from-purple-950/50 dark:via-[#120627]/80 dark:to-[#090314]/90"
                 >
                   <div className="p-3.5 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="relative flex items-center justify-center shrink-0">
                           {(voiceStatus === 'listening' || voiceStatus === 'speaking') && (
@@ -847,35 +1200,59 @@ export default function ChatBot() {
                         </div>
                       </div>
 
-                      {/* Recognition language switcher */}
-                      {speechInputAvailable && (
-                        <div className="flex items-center rounded-lg border border-purple-200 dark:border-purple-500/30 bg-white/70 dark:bg-black/40 p-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleVoiceLangChange('en-US')}
-                            className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
-                              voiceLang === 'en-US'
-                                ? 'bg-purple-600 text-white'
-                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                            }`}
-                            title="Recognize English / Roman Urdu"
+                      {/* Recognition language & voice pace switchers */}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {speechOutputAvailable && (
+                          <div
+                            className="flex items-center rounded-lg border border-purple-200 dark:border-purple-500/30 bg-white/70 dark:bg-black/40 p-0.5"
+                            title="Voice pace & tone"
                           >
-                            EN
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleVoiceLangChange('ur-PK')}
-                            className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
-                              voiceLang === 'ur-PK'
-                                ? 'bg-purple-600 text-white'
-                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                            }`}
-                            title="Recognize Urdu (Pakistan)"
-                          >
-                            UR
-                          </button>
-                        </div>
-                      )}
+                            {(Object.keys(VOICE_PROFILES) as VoiceProfileKey[]).map((key) => (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => handleVoiceProfileChange(key)}
+                                className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
+                                  voiceProfile === key
+                                    ? 'bg-purple-600 text-white'
+                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                                }`}
+                              >
+                                {VOICE_PROFILES[key].label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {speechInputAvailable && (
+                          <div className="flex items-center rounded-lg border border-purple-200 dark:border-purple-500/30 bg-white/70 dark:bg-black/40 p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleVoiceLangChange('en-US')}
+                              className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
+                                voiceLang === 'en-US'
+                                  ? 'bg-purple-600 text-white'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                              title="Recognize English / Roman Urdu"
+                            >
+                              EN
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleVoiceLangChange('ur-PK')}
+                              className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
+                                voiceLang === 'ur-PK'
+                                  ? 'bg-purple-600 text-white'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                              title="Recognize Urdu (Pakistan)"
+                            >
+                              UR
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {voiceNotice && (
@@ -884,7 +1261,7 @@ export default function ChatBot() {
                       </div>
                     )}
 
-                    {/* Call Controls */}
+                    {/* Browser Voice Call Controls */}
                     <div className="flex items-center justify-between gap-2">
                       <button
                         type="button"
@@ -931,16 +1308,147 @@ export default function ChatBot() {
                         className="py-2 px-3 rounded-xl text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-500/35 flex items-center justify-center gap-1.5 transition-all"
                       >
                         <PhoneOff className="w-3.5 h-3.5" />
-                        <span>End Call</span>
+                        <span>End Voice</span>
                       </button>
                     </div>
+                  </div>
+                </motion.div>
+              )}
+
+              {isPhoneActive && (
+                <motion.div
+                  key="phone-panel"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="overflow-hidden border-b border-purple-200/80 dark:border-purple-500/20 bg-gradient-to-b from-purple-100/70 via-purple-50/70 to-white/80 dark:from-purple-950/50 dark:via-[#120627]/80 dark:to-[#090314]/90"
+                >
+                  <div className="p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-gradient-to-br from-purple-600 to-violet-600 text-white border border-purple-400/60 shadow-md shadow-purple-500/25 flex items-center justify-center shrink-0">
+                          <PhoneCall className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              AI Phone Assistant
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full font-mono bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-300 dark:border-purple-500/30 shrink-0">
+                              {phoneDialConfirmed ? 'READY' : 'CONFIRM'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                            English &amp; Roman Urdu • Live Phone Line
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={endCall}
+                        title="Close AI phone panel"
+                        aria-label="Close AI phone panel"
+                        className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-purple-100/80 dark:hover:bg-purple-500/15 transition-colors shrink-0"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {!phoneDialConfirmed ? (
+                      <>
+                        <p className="text-[11px] leading-relaxed px-2.5 py-2 rounded-xl bg-white/80 dark:bg-white/[0.04] border border-purple-200/80 dark:border-purple-500/20 text-slate-700 dark:text-slate-200">
+                          This connects to Mohammad Touqeer&apos;s AI Phone Assistant (English &amp; Roman Urdu). Live phone calls use limited trial credits—please continue only if you intend to place a call.
+                        </p>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPhoneDialConfirmed(true)}
+                            className="flex-1 py-2 px-3 rounded-xl text-xs font-medium bg-gradient-to-r from-purple-600 to-violet-600 hover:from-purple-500 hover:to-violet-500 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                          >
+                            <PhoneCall className="w-3.5 h-3.5" />
+                            <span>Continue to Dial</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={endCall}
+                            className="py-2 px-3 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 border border-purple-200 dark:border-purple-500/25 hover:bg-purple-100/70 dark:hover:bg-purple-500/15 transition-colors shrink-0"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="px-3 py-2.5 rounded-xl bg-white/85 dark:bg-white/[0.04] border border-purple-200 dark:border-purple-500/25 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                              Direct AI Phone Number
+                            </div>
+                            <a
+                              href={AI_PHONE_NUMBER_TEL}
+                              className="text-sm font-mono font-semibold text-purple-700 dark:text-purple-300 hover:text-purple-900 dark:hover:text-white transition-colors truncate block mt-0.5"
+                              title={`Dial Mohammad Touqeer's AI phone line at ${AI_PHONE_NUMBER_DISPLAY}`}
+                            >
+                              {AI_PHONE_NUMBER_DISPLAY}
+                            </a>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleCopyPhoneNumber}
+                            title={copiedPhone ? 'Copied!' : 'Copy phone number'}
+                            aria-label={copiedPhone ? 'Copied AI phone number' : 'Copy AI phone number'}
+                            className={`py-1.5 px-2.5 rounded-lg text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors shrink-0 ${
+                              copiedPhone
+                                ? 'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/35'
+                                : 'bg-purple-50/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 border-purple-200 dark:border-purple-500/25 hover:text-purple-700 dark:hover:text-purple-200 hover:bg-purple-100/70 dark:hover:bg-purple-500/15'
+                            }`}
+                          >
+                            {copiedPhone ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <a
+                            href={AI_PHONE_NUMBER_TEL}
+                            aria-label={`Dial Now ${AI_PHONE_NUMBER_DISPLAY}`}
+                            className="flex-1 py-2 px-3 rounded-xl text-xs font-medium bg-gradient-to-r from-purple-600 to-violet-600 hover:from-purple-500 hover:to-violet-500 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>Dial Now</span>
+                          </a>
+
+                          <button
+                            type="button"
+                            onClick={endCall}
+                            className="py-2 px-3 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 border border-purple-200 dark:border-purple-500/25 hover:bg-purple-100/70 dark:hover:bg-purple-500/15 transition-colors shrink-0"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
 
             {/* Quick Starter Suggestions (when chat is short) */}
-            {messages.length <= 1 && !isCallActive && (
+            {messages.length <= 1 && callMode === 'none' && (
               <div className="px-4 pt-3 pb-1 border-b border-purple-200/80 dark:border-purple-500/10 bg-purple-50/50 dark:bg-black/30">
                 <div className="text-[11px] font-mono text-purple-700 dark:text-purple-300/80 mb-2 flex items-center gap-1">
                   <MessageSquare className="w-3 h-3" />
