@@ -1,7 +1,22 @@
 'use client'
 
-import React, { useState, useRef, useEffect } from 'react'
-import { Send, X, User, Bot, Sparkles, MessageSquare, RotateCcw } from 'lucide-react'
+import React, { useState, useRef, useEffect, useCallback } from 'react'
+import {
+  Send,
+  X,
+  User,
+  Bot,
+  Sparkles,
+  MessageSquare,
+  RotateCcw,
+  Phone,
+  PhoneOff,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  AudioLines,
+} from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
 
 interface Message {
@@ -14,6 +29,59 @@ interface ChatApiResponse {
   text?: unknown
   reply?: unknown
 }
+
+type VoiceStatus =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'muted'
+  | 'unavailable'
+  | 'error'
+
+type VoiceLang = 'en-US' | 'ur-PK'
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string
+  confidence: number
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean
+  length: number
+  [index: number]: SpeechRecognitionAlternativeLike
+}
+
+interface SpeechRecognitionResultListLike {
+  length: number
+  [index: number]: SpeechRecognitionResultLike
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  resultIndex: number
+  results: SpeechRecognitionResultListLike
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string
+  message?: string
+}
+
+interface SpeechRecognitionLike extends EventTarget {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  maxAlternatives: number
+  start: () => void
+  stop: () => void
+  abort: () => void
+  onstart: ((ev: Event) => void) | null
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null
+  onend: ((ev: Event) => void) | null
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike
 
 const FALLBACK_REPLY =
   "Sorry, I couldn't process your request right now. Please reach out via email or LinkedIn!"
@@ -29,6 +97,33 @@ function extractChatReply(data: unknown): string {
     }
   }
   return FALLBACK_REPLY
+}
+
+function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
+  if (typeof window === 'undefined') return null
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructor
+    webkitSpeechRecognition?: SpeechRecognitionConstructor
+  }
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null
+}
+
+function isSpeechSynthesisSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  )
+}
+
+function formatTextForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_~#>]+/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 const quickPrompts = [
@@ -48,30 +143,470 @@ export default function ChatBot() {
   ])
   const [inputValue, setInputValue] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+  const [isCallActive, setIsCallActive] = useState(false)
+  const [isMuted, setIsMuted] = useState(false)
+  const [isSpeakerOn, setIsSpeakerOn] = useState(true)
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle')
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
+  const [liveTranscript, setLiveTranscript] = useState('')
+  const [voiceLang, setVoiceLang] = useState<VoiceLang>('en-US')
+  const [speechInputAvailable, setSpeechInputAvailable] = useState(true)
+  const [speechOutputAvailable, setSpeechOutputAvailable] = useState(true)
+
   const scrollRef = useRef<HTMLDivElement>(null)
   const requestIdRef = useRef(0)
   const nextMessageIdRef = useRef(2)
+
+  // Mutable refs prevent stale closures across async Web Speech API callbacks.
+  const isCallActiveRef = useRef(false)
+  const isMutedRef = useRef(false)
+  const isSpeakerOnRef = useRef(true)
+  const isLoadingRef = useRef(false)
+  const isSpeakingRef = useRef(false)
+  const hasFatalVoiceErrorRef = useRef(false)
+  const voiceLangRef = useRef<VoiceLang>('en-US')
+  const callSessionRef = useRef(0)
+  const utteranceIdRef = useRef(0)
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null)
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sendQueryRef = useRef<(queryText: string, callSession?: number) => Promise<void>>(
+    async () => {}
+  )
+
+  useEffect(() => {
+    setSpeechInputAvailable(getSpeechRecognitionConstructor() !== null)
+    setSpeechOutputAvailable(isSpeechSynthesisSupported())
+  }, [])
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight
     }
-  }, [messages, isOpen, isLoading])
+  }, [messages, isOpen, isLoading, isCallActive, liveTranscript])
 
-  const sendQuery = async (queryText: string) => {
+  const clearRestartTimer = useCallback(() => {
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = null
+    }
+  }, [])
+
+  const stopRecognition = useCallback(() => {
+    clearRestartTimer()
+    const recognition = recognitionRef.current
+    if (recognition) {
+      recognition.onstart = null
+      recognition.onresult = null
+      recognition.onerror = null
+      recognition.onend = null
+      recognitionRef.current = null
+      try {
+        recognition.abort()
+      } catch {
+        // Ignore abort errors on already-stopped recognition instances.
+      }
+    }
+  }, [clearRestartTimer])
+
+  const stopSpeaking = useCallback(() => {
+    utteranceIdRef.current += 1
+    isSpeakingRef.current = false
+    utteranceRef.current = null
+    if (isSpeechSynthesisSupported()) {
+      try {
+        window.speechSynthesis.cancel()
+      } catch {
+        // Ignore browser speechSynthesis cancel errors.
+      }
+    }
+  }, [])
+
+  const startListening = useCallback(
+    (sessionId: number) => {
+      if (
+        !isCallActiveRef.current ||
+        isMutedRef.current ||
+        isLoadingRef.current ||
+        isSpeakingRef.current ||
+        hasFatalVoiceErrorRef.current ||
+        sessionId !== callSessionRef.current
+      ) {
+        return
+      }
+
+      const RecognitionCtor = getSpeechRecognitionConstructor()
+      if (!RecognitionCtor) {
+        setSpeechInputAvailable(false)
+        setVoiceStatus('unavailable')
+        setVoiceNotice(
+          'Voice input is not supported in this browser. You can continue using text chat below.'
+        )
+        return
+      }
+
+      stopSpeaking()
+      stopRecognition()
+
+      let recognition: SpeechRecognitionLike
+      try {
+        recognition = new RecognitionCtor()
+      } catch {
+        hasFatalVoiceErrorRef.current = true
+        setVoiceStatus('unavailable')
+        setVoiceNotice('Could not initialize browser speech recognition. Use text chat below.')
+        return
+      }
+
+      recognition.continuous = false
+      recognition.interimResults = true
+      recognition.lang = voiceLangRef.current
+      recognition.maxAlternatives = 1
+
+      let submittedTurn = false
+      recognitionRef.current = recognition
+
+      recognition.onstart = () => {
+        if (sessionId !== callSessionRef.current || !isCallActiveRef.current) return
+        setVoiceStatus('listening')
+        setVoiceNotice(prev =>
+          prev && prev.startsWith('Voice output') ? prev : null
+        )
+      }
+
+      recognition.onresult = (event) => {
+        if (sessionId !== callSessionRef.current || !isCallActiveRef.current) return
+
+        let interim = ''
+        let finalText = ''
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i]
+          const chunk = result[0]?.transcript ?? ''
+          if (result.isFinal) {
+            finalText += chunk
+          } else {
+            interim += chunk
+          }
+        }
+
+        const trimmedFinal = finalText.trim()
+        if (trimmedFinal && !submittedTurn) {
+          submittedTurn = true
+          setLiveTranscript('')
+          try {
+            recognition.stop()
+          } catch {
+            // Ignore stop error if already stopping.
+          }
+          void sendQueryRef.current(trimmedFinal, sessionId)
+        } else if (interim.trim()) {
+          setLiveTranscript(interim.trim())
+        }
+      }
+
+      recognition.onerror = (event) => {
+        if (sessionId !== callSessionRef.current || !isCallActiveRef.current) return
+
+        const errorCode = event.error
+        if (errorCode === 'aborted') {
+          return
+        }
+
+        if (errorCode === 'no-speech') {
+          setLiveTranscript('')
+          return
+        }
+
+        hasFatalVoiceErrorRef.current = true
+        setLiveTranscript('')
+
+        if (errorCode === 'not-allowed' || errorCode === 'service-not-allowed') {
+          setVoiceStatus('error')
+          setVoiceNotice(
+            'Microphone permission denied. Allow mic access in browser settings or use text chat below.'
+          )
+        } else if (errorCode === 'audio-capture') {
+          setVoiceStatus('error')
+          setVoiceNotice(
+            'No microphone detected. Check your audio input device or use text chat below.'
+          )
+        } else {
+          setVoiceStatus('error')
+          setVoiceNotice(
+            'Voice recognition hit a browser error. Unmute to retry or continue with text chat.'
+          )
+        }
+      }
+
+      recognition.onend = () => {
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null
+        }
+        setLiveTranscript('')
+
+        if (
+          sessionId === callSessionRef.current &&
+          isCallActiveRef.current &&
+          !isMutedRef.current &&
+          !isLoadingRef.current &&
+          !isSpeakingRef.current &&
+          !hasFatalVoiceErrorRef.current &&
+          !submittedTurn
+        ) {
+          clearRestartTimer()
+          restartTimerRef.current = setTimeout(() => {
+            startListening(sessionId)
+          }, 250)
+        }
+      }
+
+      try {
+        recognition.start()
+      } catch {
+        if (sessionId === callSessionRef.current) {
+          hasFatalVoiceErrorRef.current = true
+          setVoiceStatus('error')
+          setVoiceNotice('Could not start microphone listener. Click unmute to try again.')
+        }
+      }
+    },
+    [clearRestartTimer, stopRecognition, stopSpeaking]
+  )
+
+  const resumeAfterSpeech = useCallback(
+    (sessionId: number) => {
+      if (sessionId !== callSessionRef.current || !isCallActiveRef.current) return
+      if (isMutedRef.current) {
+        setVoiceStatus('muted')
+        return
+      }
+      if (hasFatalVoiceErrorRef.current) {
+        setVoiceStatus('error')
+        return
+      }
+      if (!getSpeechRecognitionConstructor()) {
+        setVoiceStatus('unavailable')
+        return
+      }
+      startListening(sessionId)
+    },
+    [startListening]
+  )
+
+  const speakText = useCallback(
+    (rawText: string, sessionId: number) => {
+      if (
+        sessionId !== callSessionRef.current ||
+        !isCallActiveRef.current ||
+        !isSpeakerOnRef.current
+      ) {
+        resumeAfterSpeech(sessionId)
+        return
+      }
+
+      if (!isSpeechSynthesisSupported()) {
+        setSpeechOutputAvailable(false)
+        setVoiceNotice('Voice output (speechSynthesis) is unavailable in this browser.')
+        resumeAfterSpeech(sessionId)
+        return
+      }
+
+      const spokenText = formatTextForSpeech(rawText)
+      if (!spokenText) {
+        resumeAfterSpeech(sessionId)
+        return
+      }
+
+      stopRecognition()
+      stopSpeaking()
+
+      const currentUtteranceId = ++utteranceIdRef.current
+      const utterance = new SpeechSynthesisUtterance(spokenText)
+      const langPrefix = voiceLangRef.current.split('-')[0].toLowerCase()
+      const voices = window.speechSynthesis.getVoices()
+      const preferredVoice =
+        voices.find(v => v.lang.toLowerCase().startsWith(langPrefix) && v.localService) ??
+        voices.find(v => v.lang.toLowerCase().startsWith(langPrefix))
+
+      if (preferredVoice) {
+        utterance.voice = preferredVoice
+      }
+      utterance.lang = voiceLangRef.current
+      utterance.rate = 1
+      utterance.pitch = 1
+
+      isSpeakingRef.current = true
+      utteranceRef.current = utterance
+      setVoiceStatus('speaking')
+
+      const handleFinish = () => {
+        if (currentUtteranceId !== utteranceIdRef.current) return
+        isSpeakingRef.current = false
+        utteranceRef.current = null
+        resumeAfterSpeech(sessionId)
+      }
+
+      utterance.onend = handleFinish
+      utterance.onerror = handleFinish
+
+      try {
+        window.speechSynthesis.speak(utterance)
+      } catch {
+        handleFinish()
+      }
+    },
+    [resumeAfterSpeech, stopRecognition, stopSpeaking]
+  )
+
+  const endCall = useCallback(() => {
+    callSessionRef.current += 1
+    isCallActiveRef.current = false
+    isMutedRef.current = false
+    hasFatalVoiceErrorRef.current = false
+    stopRecognition()
+    stopSpeaking()
+    setIsCallActive(false)
+    setIsMuted(false)
+    setLiveTranscript('')
+    setVoiceNotice(null)
+    setVoiceStatus('idle')
+  }, [stopRecognition, stopSpeaking])
+
+  const startCall = useCallback(() => {
+    const nextSession = ++callSessionRef.current
+    const hasRecognition = getSpeechRecognitionConstructor() !== null
+    const hasSynthesis = isSpeechSynthesisSupported()
+
+    setSpeechInputAvailable(hasRecognition)
+    setSpeechOutputAvailable(hasSynthesis)
+
+    isCallActiveRef.current = true
+    isMutedRef.current = false
+    hasFatalVoiceErrorRef.current = false
+
+    setIsOpen(true)
+    setIsCallActive(true)
+    setIsMuted(false)
+    setLiveTranscript('')
+
+    if (!hasRecognition && !hasSynthesis) {
+      setVoiceStatus('unavailable')
+      setVoiceNotice(
+        'Voice input and audio output are not supported in this browser. Text chat remains fully available.'
+      )
+      return
+    }
+
+    if (!hasRecognition) {
+      setVoiceStatus('unavailable')
+      setVoiceNotice(
+        hasSynthesis
+          ? 'Voice input is unavailable in this browser. Type below and replies can still be spoken.'
+          : 'Voice input is unavailable in this browser. You can continue with text chat.'
+      )
+      return
+    }
+
+    if (!hasSynthesis) {
+      setVoiceNotice('Voice output is unavailable in this browser; replies will appear as text.')
+    } else {
+      setVoiceNotice(null)
+    }
+
+    if (isLoadingRef.current) {
+      setVoiceStatus('thinking')
+      return
+    }
+
+    startListening(nextSession)
+  }, [startListening])
+
+  const toggleMute = useCallback(() => {
+    if (!isCallActiveRef.current) return
+    if (!getSpeechRecognitionConstructor()) {
+      setSpeechInputAvailable(false)
+      setVoiceStatus('unavailable')
+      return
+    }
+
+    const nextMuted = !isMutedRef.current
+    isMutedRef.current = nextMuted
+    setIsMuted(nextMuted)
+
+    if (nextMuted) {
+      stopRecognition()
+      setLiveTranscript('')
+      if (!isLoadingRef.current && !isSpeakingRef.current) {
+        setVoiceStatus('muted')
+      }
+    } else {
+      hasFatalVoiceErrorRef.current = false
+      setVoiceNotice(null)
+      if (isSpeakingRef.current) {
+        stopSpeaking()
+      }
+      if (!isLoadingRef.current) {
+        startListening(callSessionRef.current)
+      }
+    }
+  }, [startListening, stopRecognition, stopSpeaking])
+
+  const toggleSpeaker = useCallback(() => {
+    const nextSpeaker = !isSpeakerOnRef.current
+    isSpeakerOnRef.current = nextSpeaker
+    setIsSpeakerOn(nextSpeaker)
+
+    if (!nextSpeaker && isSpeakingRef.current) {
+      stopSpeaking()
+      if (isCallActiveRef.current) {
+        resumeAfterSpeech(callSessionRef.current)
+      }
+    }
+  }, [resumeAfterSpeech, stopSpeaking])
+
+  const handleVoiceLangChange = useCallback(
+    (nextLang: VoiceLang) => {
+      if (voiceLangRef.current === nextLang) return
+      voiceLangRef.current = nextLang
+      setVoiceLang(nextLang)
+
+      if (isCallActiveRef.current && !isMutedRef.current && !isLoadingRef.current && !isSpeakingRef.current) {
+        hasFatalVoiceErrorRef.current = false
+        startListening(callSessionRef.current)
+      }
+    },
+    [startListening]
+  )
+
+  useEffect(() => {
+    return () => {
+      callSessionRef.current += 1
+      isCallActiveRef.current = false
+      stopRecognition()
+      stopSpeaking()
+    }
+  }, [stopRecognition, stopSpeaking])
+
+  const sendQuery = async (queryText: string, activeCallSession?: number) => {
     const trimmedQuery = queryText.trim()
-    if (!trimmedQuery || isLoading) return
+    if (!trimmedQuery || isLoadingRef.current) return
 
     const requestId = ++requestIdRef.current
+    const targetCallSession = activeCallSession ?? callSessionRef.current
     const newUserMessage: Message = {
       id: nextMessageIdRef.current++,
       text: trimmedQuery,
       sender: 'user'
     }
 
+    isLoadingRef.current = true
     setMessages(prev => [...prev, newUserMessage])
     setInputValue('')
     setIsLoading(true)
+    if (isCallActiveRef.current) {
+      stopRecognition()
+      setVoiceStatus('thinking')
+    }
 
     try {
       const response = await fetch("/api/chat", {
@@ -89,36 +624,60 @@ export default function ChatBot() {
       const data: unknown = await response.json()
       if (requestId !== requestIdRef.current) return
 
+      const replyText = extractChatReply(data)
       const newBotMessage: Message = {
         id: nextMessageIdRef.current++,
-        text: extractChatReply(data),
+        text: replyText,
         sender: 'bot'
       }
 
       setMessages(prev => [...prev, newBotMessage])
+
+      if (isCallActiveRef.current && targetCallSession === callSessionRef.current) {
+        isLoadingRef.current = false
+        setIsLoading(false)
+        speakText(replyText, targetCallSession)
+        return
+      }
     } catch {
       if (requestId !== requestIdRef.current) return
 
+      const errorText =
+        "I couldn't connect to my AI server right now. Feel free to contact Mohammad directly via touqeerchamp@gmail.com!"
       const errorMessage: Message = {
         id: nextMessageIdRef.current++,
-        text: "I couldn't connect to my AI server right now. Feel free to contact Mohammad directly via touqeerchamp@gmail.com!",
+        text: errorText,
         sender: 'bot'
       }
       setMessages(prev => [...prev, errorMessage])
+
+      if (isCallActiveRef.current && targetCallSession === callSessionRef.current) {
+        isLoadingRef.current = false
+        setIsLoading(false)
+        speakText(errorText, targetCallSession)
+        return
+      }
     } finally {
       if (requestId === requestIdRef.current) {
+        isLoadingRef.current = false
         setIsLoading(false)
       }
     }
   }
 
+  sendQueryRef.current = sendQuery
+
   const handleSendMessage = () => {
-    sendQuery(inputValue)
+    void sendQuery(inputValue)
   }
 
   const handleResetChat = () => {
     requestIdRef.current += 1
+    isLoadingRef.current = false
     setIsLoading(false)
+    if (isCallActiveRef.current) {
+      endCall()
+    }
     setMessages([
       { 
         id: nextMessageIdRef.current++, 
@@ -126,6 +685,23 @@ export default function ChatBot() {
         sender: 'bot' 
       }
     ])
+  }
+
+  const handleCloseWidget = () => {
+    if (isCallActiveRef.current) {
+      endCall()
+    }
+    setIsOpen(false)
+  }
+
+  const voiceStatusLabel: Record<VoiceStatus, string> = {
+    idle: 'Ready',
+    listening: 'Listening...',
+    thinking: 'Thinking...',
+    speaking: 'Speaking...',
+    muted: 'Mic Muted',
+    unavailable: 'Voice Unavailable',
+    error: 'Mic Paused',
   }
 
   return (
@@ -157,12 +733,26 @@ export default function ChatBot() {
                   </h3>
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    <span>Online • Roman Urdu &amp; Eng</span>
+                    <span>{isCallActive ? `Voice Call • ${voiceStatusLabel[voiceStatus]}` : 'Online • Roman Urdu & Eng'}</span>
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={isCallActive ? endCall : startCall}
+                  title={isCallActive ? 'End voice call' : 'Start voice call'}
+                  aria-label={isCallActive ? 'End voice call' : 'Start voice call'}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-all border ${
+                    isCallActive
+                      ? 'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
+                      : 'bg-purple-100/80 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-500/30 hover:bg-purple-200/70 dark:hover:bg-purple-500/25'
+                  }`}
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>{isCallActive ? 'Live' : 'Call'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleResetChat}
@@ -173,7 +763,7 @@ export default function ChatBot() {
                 </button>
                 <button 
                   type="button"
-                  onClick={() => setIsOpen(false)}
+                  onClick={handleCloseWidget}
                   title="Close chat"
                   className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-purple-100 dark:hover:bg-purple-500/10 rounded-xl transition-colors"
                 >
@@ -182,8 +772,175 @@ export default function ChatBot() {
               </div>
             </div>
 
+            {/* Voice Call View / Bar */}
+            <AnimatePresence>
+              {isCallActive && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="overflow-hidden border-b border-purple-200/80 dark:border-purple-500/20 bg-gradient-to-b from-purple-100/70 via-purple-50/70 to-white/80 dark:from-purple-950/50 dark:via-[#120627]/80 dark:to-[#090314]/90"
+                >
+                  <div className="p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="relative flex items-center justify-center shrink-0">
+                          {(voiceStatus === 'listening' || voiceStatus === 'speaking') && (
+                            <span className="absolute inset-0 rounded-full bg-purple-500/30 dark:bg-purple-400/25 animate-ping" />
+                          )}
+                          <div
+                            className={`relative w-10 h-10 rounded-full flex items-center justify-center border transition-colors ${
+                              voiceStatus === 'listening'
+                                ? 'bg-purple-600 text-white border-purple-400 shadow-md shadow-purple-500/30'
+                                : voiceStatus === 'speaking'
+                                  ? 'bg-violet-600 text-white border-violet-400 shadow-md shadow-violet-500/30'
+                                  : voiceStatus === 'thinking'
+                                    ? 'bg-purple-500/20 dark:bg-purple-500/25 text-purple-700 dark:text-purple-300 border-purple-300 dark:border-purple-500/40 animate-pulse'
+                                    : 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-purple-200 dark:border-purple-500/20'
+                            }`}
+                          >
+                            {voiceStatus === 'speaking' ? (
+                              <Volume2 className="w-4 h-4" />
+                            ) : voiceStatus === 'muted' ? (
+                              <MicOff className="w-4 h-4" />
+                            ) : voiceStatus === 'listening' ? (
+                              <AudioLines className="w-4 h-4" />
+                            ) : (
+                              <Mic className="w-4 h-4" />
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                              {voiceStatusLabel[voiceStatus]}
+                            </span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono border ${
+                                voiceStatus === 'listening'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/30'
+                                  : voiceStatus === 'speaking'
+                                    ? 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-300 dark:border-purple-500/30'
+                                    : voiceStatus === 'thinking'
+                                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/30'
+                                      : 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-white/15'
+                              }`}
+                            >
+                              {voiceStatus.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                            {liveTranscript
+                              ? `"${liveTranscript}"`
+                              : voiceStatus === 'listening'
+                                ? 'Speak now in English or Roman Urdu...'
+                                : voiceStatus === 'thinking'
+                                  ? 'Getting response from Tauqeer AI...'
+                                  : voiceStatus === 'speaking'
+                                    ? 'Playing voice response...'
+                                    : voiceStatus === 'muted'
+                                      ? 'Click Unmute to resume speaking'
+                                      : 'Use controls below or type a message'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Recognition language switcher */}
+                      {speechInputAvailable && (
+                        <div className="flex items-center rounded-lg border border-purple-200 dark:border-purple-500/30 bg-white/70 dark:bg-black/40 p-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleVoiceLangChange('en-US')}
+                            className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
+                              voiceLang === 'en-US'
+                                ? 'bg-purple-600 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                            title="Recognize English / Roman Urdu"
+                          >
+                            EN
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleVoiceLangChange('ur-PK')}
+                            className={`px-1.5 py-0.5 text-[10px] font-mono rounded-md transition-colors ${
+                              voiceLang === 'ur-PK'
+                                ? 'bg-purple-600 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                            title="Recognize Urdu (Pakistan)"
+                          >
+                            UR
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {voiceNotice && (
+                      <div className="text-[11px] leading-snug px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200">
+                        {voiceNotice}
+                      </div>
+                    )}
+
+                    {/* Call Controls */}
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        disabled={!speechInputAvailable}
+                        className={`flex-1 py-2 px-2.5 rounded-xl text-xs font-medium border flex items-center justify-center gap-1.5 transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
+                          isMuted
+                            ? 'bg-amber-500/15 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/30'
+                            : 'bg-white/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 border-purple-200 dark:border-purple-500/25 hover:bg-purple-100/70 dark:hover:bg-purple-500/15'
+                        }`}
+                      >
+                        {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                        <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={toggleSpeaker}
+                        disabled={!speechOutputAvailable}
+                        title={
+                          speechOutputAvailable
+                            ? isSpeakerOn
+                              ? 'Mute voice replies'
+                              : 'Unmute voice replies'
+                            : 'Voice output unavailable in this browser'
+                        }
+                        className={`flex-1 py-2 px-2.5 rounded-xl text-xs font-medium border flex items-center justify-center gap-1.5 transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
+                          !isSpeakerOn || !speechOutputAvailable
+                            ? 'bg-slate-200/70 dark:bg-white/[0.03] text-slate-500 dark:text-slate-400 border-slate-300 dark:border-white/10'
+                            : 'bg-white/80 dark:bg-white/[0.05] text-purple-700 dark:text-purple-200 border-purple-200 dark:border-purple-500/25 hover:bg-purple-100/70 dark:hover:bg-purple-500/15'
+                        }`}
+                      >
+                        {isSpeakerOn && speechOutputAvailable ? (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <VolumeX className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isSpeakerOn && speechOutputAvailable ? 'Voice On' : 'Voice Off'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={endCall}
+                        className="py-2 px-3 rounded-xl text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-500/35 flex items-center justify-center gap-1.5 transition-all"
+                      >
+                        <PhoneOff className="w-3.5 h-3.5" />
+                        <span>End Call</span>
+                      </button>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             {/* Quick Starter Suggestions (when chat is short) */}
-            {messages.length <= 1 && (
+            {messages.length <= 1 && !isCallActive && (
               <div className="px-4 pt-3 pb-1 border-b border-purple-200/80 dark:border-purple-500/10 bg-purple-50/50 dark:bg-black/30">
                 <div className="text-[11px] font-mono text-purple-700 dark:text-purple-300/80 mb-2 flex items-center gap-1">
                   <MessageSquare className="w-3 h-3" />
@@ -291,7 +1048,7 @@ export default function ChatBot() {
 
         {/* 3D Orb Button */}
         <button
-          onClick={() => setIsOpen(!isOpen)}
+          onClick={() => (isOpen ? handleCloseWidget() : setIsOpen(true))}
           className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gradient-to-br from-purple-500 via-violet-600 to-indigo-800 p-[2px] shadow-[0_10px_35px_rgba(147,51,234,0.45),inset_0_1px_2px_rgba(255,255,255,0.4)] transition-all duration-300 hover:scale-105 active:scale-95 flex items-center justify-center cursor-pointer"
           aria-label={isOpen ? "Close AI Chat" : "Open AI Chat Assistant"}
         >
