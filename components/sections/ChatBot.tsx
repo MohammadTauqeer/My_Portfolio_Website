@@ -10,6 +10,27 @@ interface Message {
   sender: 'user' | 'bot'
 }
 
+interface ChatApiResponse {
+  text?: unknown
+  reply?: unknown
+}
+
+const FALLBACK_REPLY =
+  "Sorry, I couldn't process your request right now. Please reach out via email or LinkedIn!"
+
+function extractChatReply(data: unknown): string {
+  if (data && typeof data === 'object') {
+    const { text, reply } = data as ChatApiResponse
+    if (typeof text === 'string' && text.trim()) {
+      return text.trim()
+    }
+    if (typeof reply === 'string' && reply.trim()) {
+      return reply.trim()
+    }
+  }
+  return FALLBACK_REPLY
+}
+
 const quickPrompts = [
   "🚀 What are your top projects?",
   "⚡ What is your primary tech stack?",
@@ -28,6 +49,8 @@ export default function ChatBot() {
   const [inputValue, setInputValue] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const requestIdRef = useRef(0)
+  const nextMessageIdRef = useRef(2)
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -36,11 +59,13 @@ export default function ChatBot() {
   }, [messages, isOpen, isLoading])
 
   const sendQuery = async (queryText: string) => {
-    if (!queryText.trim() || isLoading) return
+    const trimmedQuery = queryText.trim()
+    if (!trimmedQuery || isLoading) return
 
+    const requestId = ++requestIdRef.current
     const newUserMessage: Message = {
-      id: Date.now(),
-      text: queryText,
+      id: nextMessageIdRef.current++,
+      text: trimmedQuery,
       sender: 'user'
     }
 
@@ -54,30 +79,36 @@ export default function ChatBot() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ query: queryText }),
+        body: JSON.stringify({ query: trimmedQuery }),
       })
 
       if (!response.ok) {
         throw new Error("Failed to fetch response")
       }
 
-      const data = await response.json()
+      const data: unknown = await response.json()
+      if (requestId !== requestIdRef.current) return
+
       const newBotMessage: Message = {
-        id: Date.now() + 1,
-        text: data.reply || "Sorry, I couldn't process your request right now. Please reach out via email or LinkedIn!",
+        id: nextMessageIdRef.current++,
+        text: extractChatReply(data),
         sender: 'bot'
       }
 
       setMessages(prev => [...prev, newBotMessage])
     } catch {
+      if (requestId !== requestIdRef.current) return
+
       const errorMessage: Message = {
-        id: Date.now() + 1,
+        id: nextMessageIdRef.current++,
         text: "I couldn't connect to my AI server right now. Feel free to contact Mohammad directly via touqeerchamp@gmail.com!",
         sender: 'bot'
       }
       setMessages(prev => [...prev, errorMessage])
     } finally {
-      setIsLoading(false)
+      if (requestId === requestIdRef.current) {
+        setIsLoading(false)
+      }
     }
   }
 
@@ -86,9 +117,11 @@ export default function ChatBot() {
   }
 
   const handleResetChat = () => {
+    requestIdRef.current += 1
+    setIsLoading(false)
     setMessages([
       { 
-        id: Date.now(), 
+        id: nextMessageIdRef.current++, 
         text: "Chat reset! How can I assist you with Tauqeer's portfolio today?", 
         sender: 'bot' 
       }
