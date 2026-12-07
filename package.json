@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/clean-dev.mjs && next dev",
     "build": "npx next build",
     "start": "next start",
     "lint": "next lint"

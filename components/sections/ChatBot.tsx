@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useRef, useEffect, useCallback } from 'react'
+import Image from 'next/image'
 import {
   Send,
   X,
@@ -349,6 +350,48 @@ const quickPrompts = [
   "⚡ What is your primary tech stack?",
   "💼 How can I hire or contact you?",
 ]
+
+const BOT_AVATAR_SOURCES = ['/ai-bot-avatar.png', '/images/ai-bot-avatar.avif'] as const
+
+interface BotAvatarProps {
+  alt: string
+  sizes: string
+  priority?: boolean
+  imageClassName?: string
+  fallbackIconClassName?: string
+}
+
+/**
+ * Renders the 3D AI assistant avatar with automatic fallback from PNG to AVIF to the Sparkles icon.
+ */
+function BotAvatar({
+  alt,
+  sizes,
+  priority = false,
+  imageClassName = 'object-cover object-center',
+  fallbackIconClassName = 'w-5 h-5 text-purple-300',
+}: BotAvatarProps) {
+  const [sourceIndex, setSourceIndex] = useState(0)
+
+  if (sourceIndex >= BOT_AVATAR_SOURCES.length) {
+    return <Sparkles className={fallbackIconClassName} aria-hidden="true" />
+  }
+
+  return (
+    <Image
+      key={BOT_AVATAR_SOURCES[sourceIndex]}
+      src={BOT_AVATAR_SOURCES[sourceIndex]}
+      alt={alt}
+      fill
+      sizes={sizes}
+      priority={priority}
+      className={imageClassName}
+      onError={() =>
+        setSourceIndex((prev) => (prev < BOT_AVATAR_SOURCES.length ? prev + 1 : prev))
+      }
+    />
+  )
+}
 
 export default function ChatBot() {
   const [isOpen, setIsOpen] = useState(false)
@@ -1050,8 +1093,13 @@ export default function ChatBot() {
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="relative shrink-0">
                   <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-purple-500 to-violet-700 p-[1.5px] shadow-sm">
-                    <div className="w-full h-full rounded-xl bg-purple-50 dark:bg-[#0c041c] flex items-center justify-center text-purple-600 dark:text-purple-300">
-                      <Sparkles className="w-4 h-4 text-purple-600 dark:text-purple-300" />
+                    <div className="relative w-full h-full rounded-xl bg-purple-50 dark:bg-[#0c041c] overflow-hidden flex items-center justify-center text-purple-600 dark:text-purple-300">
+                      <BotAvatar
+                        alt="Tauqeer AI Assistant"
+                        sizes="36px"
+                        imageClassName="object-cover scale-[1.25] object-center"
+                        fallbackIconClassName="w-4 h-4 text-purple-600 dark:text-purple-300"
+                      />
                     </div>
                   </div>
                   <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#090314]" />
@@ -1562,7 +1610,7 @@ export default function ChatBot() {
         >
           <div className="w-full h-full rounded-full bg-gradient-to-br from-[#1a0836] via-[#0e0320] to-[#05000a] flex items-center justify-center relative overflow-hidden">
             {/* 3D Specular Highlight */}
-            <div className="absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/20 to-transparent pointer-events-none" />
+            <div className="absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/20 to-transparent pointer-events-none z-10" />
 
             <AnimatePresence mode="wait">
               {isOpen ? (
@@ -1578,21 +1626,27 @@ export default function ChatBot() {
                 </motion.div>
               ) : (
                 <motion.div
-                  key="sparkles"
+                  key="bot-avatar"
                   initial={{ rotate: 90, opacity: 0, scale: 0.7 }}
                   animate={{ rotate: 0, opacity: 1, scale: 1 }}
                   exit={{ rotate: -90, opacity: 0, scale: 0.7 }}
                   transition={{ duration: 0.2 }}
-                  className="flex items-center justify-center text-purple-200 group-hover:text-white transition-colors"
+                  className="relative w-full h-full flex items-center justify-center text-purple-200 group-hover:text-white transition-colors"
                 >
-                  <Sparkles className="w-7 h-7 text-purple-300 drop-shadow-[0_0_8px_rgba(192,132,252,0.8)]" />
+                  <BotAvatar
+                    alt="Tauqeer AI Assistant"
+                    sizes="64px"
+                    priority
+                    imageClassName="object-cover scale-[1.2] object-center drop-shadow-[0_0_8px_rgba(192,132,252,0.7)]"
+                    fallbackIconClassName="w-7 h-7 text-purple-300 drop-shadow-[0_0_8px_rgba(192,132,252,0.8)]"
+                  />
                 </motion.div>
               )}
             </AnimatePresence>
 
             {/* Live Online Ping Dot */}
             {!isOpen && (
-              <span className="absolute top-1.5 right-1.5 flex h-3 w-3">
+              <span className="absolute top-1.5 right-1.5 flex h-3 w-3 z-20">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500 border-2 border-white dark:border-[#090314]"></span>
               </span>
